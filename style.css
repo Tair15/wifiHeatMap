@@ -40,12 +40,12 @@
 
 * { box-sizing: border-box; }
 
-/* .toast / .empty-hint / .modal-backdrop set their own `display`, which
-   otherwise beats the browser's default `[hidden]{display:none}` rule. */
-.modal-backdrop[hidden],
-.toast[hidden],
-.empty-hint[hidden] {
-  display: none;
+/* Belt-and-suspenders: any element with its own `display` (`.btn`, `.toast`,
+   `.empty-hint`, `.modal-backdrop`, flex/grid panels, ...) would otherwise
+   beat the browser's default `[hidden]{display:none}` rule and stay visible
+   (and, worse, stay clickable) while `hidden` is set. */
+[hidden] {
+  display: none !important;
 }
 
 html, body {
@@ -183,6 +183,53 @@ fieldset.field { border: none; padding: 0; margin: 14px 0; }
   flex-wrap: wrap;
   margin-bottom: 10px;
 }
+
+/* ---------- mode tabs ---------- */
+.mode-tabs {
+  display: flex;
+  gap: 4px;
+  margin-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+}
+.mode-tab {
+  border: none;
+  background: none;
+  padding: 8px 6px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--muted);
+  cursor: pointer;
+  border-bottom: 2px solid transparent;
+  margin-bottom: -1px;
+}
+.mode-tab[aria-selected="true"] { color: var(--text-primary); border-bottom-color: var(--accent); }
+.mode-tab:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.walk-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+.walk-note {
+  font-size: 12px;
+  color: var(--muted);
+  margin: 8px 2px 0;
+  line-height: 1.5;
+}
+
+.scale-bar {
+  position: absolute;
+  left: 12px;
+  bottom: 12px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  background: rgba(0,0,0,0.55);
+  color: #fff;
+  padding: 4px 9px;
+  border-radius: 6px;
+  font-size: 11px;
+  pointer-events: none;
+  z-index: 4;
+}
+.scale-bar-line { height: 2px; background: #fff; display: inline-block; }
 
 .stat-row {
   display: flex;
@@ -447,5 +494,8 @@ fieldset.field { border: none; padding: 0; margin: 14px 0; }
 
 @media (max-width: 480px) {
   .app { padding: 10px 10px 32px; }
-  .stat-row { display: none; }
+  /* walk mode is the phone-first flow - its live stats stay visible;
+     only the manual-mode stat row gets dropped for space. */
+  #statRow { display: none; }
+  .stat-row .stat { text-align: left; }
 }

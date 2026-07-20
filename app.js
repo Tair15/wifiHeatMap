@@ -1,12 +1,21 @@
 (() => {
   'use strict';
 
-  const STORAGE_KEY = 'aptHeatmap.v1';
+  const STORAGE_KEY = 'aptHeatmap.v2';
   const MAX_IMAGE_DIM = 1600;
-  const DEFAULT_SETTINGS = { referenceMbps: 100, testSize: 'quick', showLabels: false };
+  const DEFAULT_SETTINGS = {
+    referenceMbps: 100, testSize: 'quick', showLabels: false,
+    strideLength: 0.75, sampleIntervalSec: 3,
+  };
   const PING_ATTEMPTS = 6;
   const PING_TIMEOUT_MS = 3000;
   const DOWNLOAD_TIMEOUT_MS = 12000;
+  const WALK_PING_ATTEMPTS = 3;
+
+  // step detector (simple peak-with-hysteresis pedometer over accelerometer magnitude)
+  const STEP_THRESHOLD_HIGH = 1.5; // m/s^2 above the rolling gravity baseline
+  const STEP_THRESHOLD_LOW = 0.5;
+  const STEP_MIN_INTERVAL_MS = 300;
 
   // score -> color anchors, taken from the app's fixed status scale
   // (good / warning / serious / critical) - never reused for anything else.
@@ -65,7 +74,11 @@
 
   let state = {
     image: null, // { dataUrl, w, h }
-    points: [],  // { id, x, y, ts, ping, mbps, score, dead, timedOut, conn }
+    points: [],  // { id, x, y, ts, ping, mbps, score, dead, timedOut, conn } - manual mode, x/y normalized 0..1
+    walk: {
+      path: [],    // { x, y, t } in meters, dead-reckoned trail
+      samples: [], // { x, y, t, ping, mbps, score, dead } in meters, periodic measurements while walking
+    },
     settings: { ...DEFAULT_SETTINGS },
   };
 
@@ -81,6 +94,10 @@
       if (parsed && typeof parsed === 'object') {
         state.image = parsed.image || null;
         state.points = Array.isArray(parsed.points) ? parsed.points : [];
+        state.walk = {
+          path: Array.isArray(parsed.walk && parsed.walk.path) ? parsed.walk.path : [],
+          samples: Array.isArray(parsed.walk && parsed.walk.samples) ? parsed.walk.samples : [],
+        };
         state.settings = { ...DEFAULT_SETTINGS, ...(parsed.settings || {}) };
       }
     } catch (e) {
@@ -120,13 +137,34 @@
     clearPointsBtn: document.getElementById('clearPointsBtn'),
     settingsModal: document.getElementById('settingsModal'),
     referenceMbpsInput: document.getElementById('referenceMbpsInput'),
+    strideLengthInput: document.getElementById('strideLengthInput'),
+    sampleIntervalInput: document.getElementById('sampleIntervalInput'),
     showLabelsInput: document.getElementById('showLabelsInput'),
     removeImageBtn: document.getElementById('removeImageBtn'),
     settingsCloseBtn: document.getElementById('settingsCloseBtn'),
+
+    tabWalk: document.getElementById('tabWalk'),
+    tabManual: document.getElementById('tabManual'),
+    walkPanel: document.getElementById('walkPanel'),
+    manualPanel: document.getElementById('manualPanel'),
+
+    walkStartBtn: document.getElementById('walkStartBtn'),
+    walkPauseBtn: document.getElementById('walkPauseBtn'),
+    walkStopBtn: document.getElementById('walkStopBtn'),
+    walkHereBtn: document.getElementById('walkHereBtn'),
+    walkStatRow: document.getElementById('walkStatRow'),
+    walkMapWrap: document.getElementById('walkMapWrap'),
+    walkCanvas: document.getElementById('walkCanvas'),
+    walkEmptyHint: document.getElementById('walkEmptyHint'),
+    walkScaleBar: document.getElementById('walkScaleBar'),
+    walkScaleBarLine: document.getElementById('walkScaleBarLine'),
+    walkScaleBarLabel: document.getElementById('walkScaleBarLabel'),
+    clearWalkBtn: document.getElementById('clearWalkBtn'),
   };
 
   const mapCtx = el.mapCanvas.getContext('2d');
   const markerCtx = el.markerCanvas.getContext('2d');
+  const walkCtx = el.walkCanvas.getContext('2d');
 
   // ---------------------------------------------------------------- toast
 
@@ -214,7 +252,7 @@
     }
 
     if (state.points.length > 0) {
-      drawHeat(w, h);
+      renderHeatLayer(mapCtx, w, h, state.points);
     }
 
     el.emptyHint.hidden = state.points.length > 0;
@@ -231,12 +269,12 @@
     mapCtx.stroke();
   }
 
-  function drawHeat(w, h) {
+  // pts: array of { x, y, score } with x/y already normalized to 0..1 over (w, h)
+  function renderHeatLayer(ctx, w, h, pts) {
     const gridW = 110;
     const gridH = Math.max(1, Math.round(gridW * (h / w)));
     const data = new Uint8ClampedArray(gridW * gridH * 4);
     const power = 2.2;
-    const pts = state.points;
     const diag = Math.sqrt(2);
 
     for (let gy = 0; gy < gridH; gy++) {
@@ -263,9 +301,9 @@
     off.width = gridW; off.height = gridH;
     off.getContext('2d').putImageData(new ImageData(data, gridW, gridH), 0, 0);
 
-    mapCtx.imageSmoothingEnabled = true;
-    mapCtx.imageSmoothingQuality = 'high';
-    mapCtx.drawImage(off, 0, 0, w, h);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(off, 0, 0, w, h);
   }
 
   // ---------------------------------------------------------------- drawing: markers
@@ -310,14 +348,27 @@
     drawMarkers();
   }
 
-  const relayout = debounce(() => { applyMapAspect(); renderAll(); }, 80);
+  const relayout = debounce(() => { applyMapAspect(); renderAll(); renderWalk(); }, 80);
   window.addEventListener('resize', relayout);
+
+  // ---------------------------------------------------------------- mode tabs
+
+  function setActiveTab(tab) {
+    const isWalk = tab === 'walk';
+    el.tabWalk.setAttribute('aria-selected', String(isWalk));
+    el.tabManual.setAttribute('aria-selected', String(!isWalk));
+    el.walkPanel.hidden = !isWalk;
+    el.manualPanel.hidden = isWalk;
+    if (isWalk) renderWalk(); else renderAll();
+  }
+  el.tabWalk.addEventListener('click', () => setActiveTab('walk'));
+  el.tabManual.addEventListener('click', () => setActiveTab('manual'));
 
   // ---------------------------------------------------------------- measurement
 
-  async function pingTest(onProgress) {
+  async function pingTest(onProgress, attempts = PING_ATTEMPTS) {
     const samples = [];
-    for (let i = 0; i < PING_ATTEMPTS; i++) {
+    for (let i = 0; i < attempts; i++) {
       const url = `assets/ping.txt?_=${Date.now()}_${i}_${Math.random().toString(36).slice(2)}`;
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), PING_TIMEOUT_MS);
@@ -330,7 +381,7 @@
       } finally {
         clearTimeout(timer);
       }
-      onProgress(i + 1, PING_ATTEMPTS);
+      onProgress(i + 1, attempts);
     }
     if (samples.length === 0) return { pingMs: null };
     samples.sort((a, b) => a - b);
@@ -593,7 +644,7 @@
   // ---------------------------------------------------------------- export / import / clear
 
   el.exportBtn.addEventListener('click', () => {
-    const payload = { version: 1, exportedAt: new Date().toISOString(), ...state };
+    const payload = { version: 2, exportedAt: new Date().toISOString(), ...state };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
@@ -612,13 +663,19 @@
         if (!Array.isArray(data.points)) throw new Error('нет points[]');
         state.image = data.image || null;
         state.points = data.points;
+        state.walk = {
+          path: Array.isArray(data.walk && data.walk.path) ? data.walk.path : [],
+          samples: Array.isArray(data.walk && data.walk.samples) ? data.walk.samples : [],
+        };
         state.settings = { ...DEFAULT_SETTINGS, ...(data.settings || {}) };
         saveState();
         applySettingsToForm();
         applyMapAspect();
         renderAll();
+        renderWalk();
         renderPointsTable();
         renderStats();
+        updateWalkStats();
         showToast('Данные импортированы.', 2500);
       } catch (e) {
         showToast('Не удалось прочитать файл: ' + e.message, 4000);
@@ -642,12 +699,13 @@
   // ---------------------------------------------------------------- snapshot export
 
   el.snapshotBtn.addEventListener('click', () => {
-    const w = el.mapCanvas.width, h = el.mapCanvas.height;
+    const walkActive = !el.walkPanel.hidden;
+    const layers = walkActive ? [el.walkCanvas] : [el.mapCanvas, el.markerCanvas];
+    const w = layers[0].width, h = layers[0].height;
     const tmp = document.createElement('canvas');
     tmp.width = w; tmp.height = h;
     const tctx = tmp.getContext('2d');
-    tctx.drawImage(el.mapCanvas, 0, 0);
-    tctx.drawImage(el.markerCanvas, 0, 0);
+    for (const layer of layers) tctx.drawImage(layer, 0, 0);
     const a = document.createElement('a');
     a.href = tmp.toDataURL('image/png');
     a.download = `apartment-heatmap-snapshot-${new Date().toISOString().slice(0, 10)}.png`;
@@ -658,6 +716,8 @@
 
   function applySettingsToForm() {
     el.referenceMbpsInput.value = state.settings.referenceMbps;
+    el.strideLengthInput.value = state.settings.strideLength;
+    el.sampleIntervalInput.value = state.settings.sampleIntervalSec;
     document.querySelector(`input[name="testSize"][value="${state.settings.testSize}"]`).checked = true;
     el.showLabelsInput.checked = !!state.settings.showLabels;
   }
@@ -670,11 +730,16 @@
   function closeSettings() {
     const ref = parseFloat(el.referenceMbpsInput.value);
     state.settings.referenceMbps = Number.isFinite(ref) && ref > 0 ? ref : DEFAULT_SETTINGS.referenceMbps;
+    const stride = parseFloat(el.strideLengthInput.value);
+    state.settings.strideLength = Number.isFinite(stride) && stride > 0 ? stride : DEFAULT_SETTINGS.strideLength;
+    const interval = parseFloat(el.sampleIntervalInput.value);
+    state.settings.sampleIntervalSec = Number.isFinite(interval) && interval > 0 ? interval : DEFAULT_SETTINGS.sampleIntervalSec;
     state.settings.testSize = document.querySelector('input[name="testSize"]:checked').value;
     state.settings.showLabels = el.showLabelsInput.checked;
     saveState();
     el.settingsModal.hidden = true;
     renderAll();
+    renderWalk();
   }
   el.settingsCloseBtn.addEventListener('click', closeSettings);
   el.settingsModal.addEventListener('click', (e) => { if (e.target === el.settingsModal) closeSettings(); });
@@ -693,14 +758,365 @@
     el.floorplanInput.value = '';
   });
 
+  // ---------------------------------------------------------------- auto-walk (dead reckoning)
+  //
+  // There is no usable indoor positioning in a browser (GPS is typically
+  // useless indoors). Instead: count steps from the accelerometer, read
+  // heading from the compass, and integrate a walked path - the same
+  // "pedestrian dead reckoning" idea offline nav apps use. It drifts over
+  // a long session; the "Я здесь" button lets the walker snap back to a
+  // known landmark (e.g. the front door) to correct it.
+
+  let walking = false;
+  let walkPaused = false;
+  let recalibrateArmed = false;
+  let currentPos = { x: 0, y: 0 }; // meters
+  let headingCurrent = 0; // degrees, 0 = "up" on the walk canvas
+  let gravityEstimate = 9.8;
+  let stepArmed = false;
+  let lastStepTime = 0;
+  let walkStartTime = 0;
+  let walkMeasuring = false;
+  let measurementTimer = null;
+  let sensorsAttached = false;
+  let walkView = null; // { scale, offX, offY } - current meters->px transform, for hit-testing taps
+
+  const sensorsSupported = () => typeof DeviceMotionEvent !== 'undefined';
+
+  async function requestSensorPermission() {
+    try {
+      if (typeof DeviceMotionEvent !== 'undefined' && typeof DeviceMotionEvent.requestPermission === 'function') {
+        if ((await DeviceMotionEvent.requestPermission()) !== 'granted') return false;
+      }
+      if (typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function') {
+        if ((await DeviceOrientationEvent.requestPermission()) !== 'granted') return false;
+      }
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function onStep() {
+    const rad = (headingCurrent * Math.PI) / 180;
+    const stride = state.settings.strideLength || DEFAULT_SETTINGS.strideLength;
+    currentPos = {
+      x: currentPos.x + stride * Math.sin(rad),
+      y: currentPos.y - stride * Math.cos(rad),
+    };
+    state.walk.path.push({ x: currentPos.x, y: currentPos.y, t: Date.now() });
+    saveState();
+    updateWalkStats();
+    renderWalk();
+  }
+
+  function onDeviceMotion(e) {
+    if (!walking || walkPaused) return;
+    const a = e.accelerationIncludingGravity || e.acceleration;
+    if (!a || a.x == null) return;
+    const mag = Math.sqrt(a.x * a.x + a.y * a.y + a.z * a.z);
+    gravityEstimate = gravityEstimate * 0.92 + mag * 0.08;
+    const dynamic = mag - gravityEstimate;
+
+    if (!stepArmed && dynamic > STEP_THRESHOLD_HIGH) {
+      stepArmed = true;
+    } else if (stepArmed && dynamic < STEP_THRESHOLD_LOW) {
+      stepArmed = false;
+      const now = performance.now();
+      if (now - lastStepTime > STEP_MIN_INTERVAL_MS) {
+        lastStepTime = now;
+        onStep();
+      }
+    }
+  }
+
+  function onDeviceOrientation(e) {
+    if (typeof e.webkitCompassHeading === 'number') {
+      headingCurrent = e.webkitCompassHeading; // iOS: already 0=north, clockwise
+    } else if (e.alpha != null) {
+      headingCurrent = (360 - e.alpha) % 360; // best-effort on other browsers
+    }
+  }
+
+  async function walkMeasurementTick() {
+    if (!walking || walkPaused || walkMeasuring) return;
+    walkMeasuring = true;
+    const posAtStart = { x: currentPos.x, y: currentPos.y };
+    try {
+      const ping = await pingTest(() => {}, WALK_PING_ATTEMPTS);
+      const dl = await downloadTest('quick', () => {});
+      const dead = dl.failed && ping.pingMs == null;
+      const pingScore = ping.pingMs != null ? clamp(100 - (ping.pingMs - 20) * 0.65, 0, 100) : 0;
+      const speedScore = clamp((dl.mbps / state.settings.referenceMbps) * 100, 0, 100);
+      const score = dead ? 0 : Math.round(speedScore * 0.65 + pingScore * 0.35);
+      state.walk.samples.push({
+        x: posAtStart.x, y: posAtStart.y, t: Date.now(),
+        ping: ping.pingMs, mbps: Math.round(dl.mbps * 10) / 10, score, dead,
+      });
+      saveState();
+      updateWalkStats();
+      renderWalk();
+    } finally {
+      walkMeasuring = false;
+    }
+  }
+
+  function computeWalkView(rect) {
+    const pts = [...state.walk.path, ...state.walk.samples, currentPos];
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (const p of pts) {
+      if (p.x < minX) minX = p.x; if (p.x > maxX) maxX = p.x;
+      if (p.y < minY) minY = p.y; if (p.y > maxY) maxY = p.y;
+    }
+    if (!Number.isFinite(minX)) { minX = -2; maxX = 2; minY = -1.5; maxY = 1.5; }
+    const pad = 1.5;
+    minX -= pad; maxX += pad; minY -= pad; maxY += pad;
+    const minSpanX = 4, minSpanY = 3;
+    if (maxX - minX < minSpanX) { const c = (maxX + minX) / 2; minX = c - minSpanX / 2; maxX = c + minSpanX / 2; }
+    if (maxY - minY < minSpanY) { const c = (maxY + minY) / 2; minY = c - minSpanY / 2; maxY = c + minSpanY / 2; }
+    const spanX = maxX - minX, spanY = maxY - minY;
+    const scale = Math.min(rect.width / spanX, rect.height / spanY);
+    return {
+      scale,
+      offX: (rect.width - spanX * scale) / 2 - minX * scale,
+      offY: (rect.height - spanY * scale) / 2 - minY * scale,
+    };
+  }
+
+  function renderWalk() {
+    if (el.walkPanel.hidden) return;
+    const rect = el.walkMapWrap.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    el.walkCanvas.width = Math.max(1, Math.round(rect.width * dpr));
+    el.walkCanvas.height = Math.max(1, Math.round(rect.height * dpr));
+    walkCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const w = rect.width, h = rect.height;
+    walkCtx.clearRect(0, 0, w, h);
+
+    const hasData = state.walk.path.length > 0 || state.walk.samples.length > 0;
+    el.walkEmptyHint.hidden = walking || hasData;
+    if (!hasData) { el.walkScaleBar.hidden = true; walkView = null; return; }
+
+    const cssVar = (name, fallback) => getComputedStyle(document.documentElement).getPropertyValue(name).trim() || fallback;
+    const view = computeWalkView(rect);
+    walkView = view;
+    const toPx = (p) => ({ x: p.x * view.scale + view.offX, y: p.y * view.scale + view.offY });
+
+    walkCtx.fillStyle = cssVar('--surface-1', '#1a1a19');
+    walkCtx.fillRect(0, 0, w, h);
+
+    // 1-meter reference grid
+    walkCtx.strokeStyle = cssVar('--gridline', '#e1e0d9');
+    walkCtx.lineWidth = 1;
+    walkCtx.beginPath();
+    const minXm = -view.offX / view.scale, maxXm = (w - view.offX) / view.scale;
+    const minYm = -view.offY / view.scale, maxYm = (h - view.offY) / view.scale;
+    for (let gx = Math.floor(minXm); gx <= Math.ceil(maxXm); gx++) {
+      const px = gx * view.scale + view.offX;
+      walkCtx.moveTo(px + 0.5, 0); walkCtx.lineTo(px + 0.5, h);
+    }
+    for (let gy = Math.floor(minYm); gy <= Math.ceil(maxYm); gy++) {
+      const py = gy * view.scale + view.offY;
+      walkCtx.moveTo(0, py + 0.5); walkCtx.lineTo(w, py + 0.5);
+    }
+    walkCtx.stroke();
+
+    // coverage cloud from the periodic measurements
+    if (state.walk.samples.length > 0) {
+      const normPts = state.walk.samples.map((p) => {
+        const px = toPx(p);
+        return { x: px.x / w, y: px.y / h, score: p.score };
+      });
+      renderHeatLayer(walkCtx, w, h, normPts);
+    }
+
+    // the walked trail itself
+    if (state.walk.path.length > 1) {
+      walkCtx.strokeStyle = cssVar('--text-secondary', '#52514e');
+      walkCtx.lineWidth = 2;
+      walkCtx.lineJoin = 'round';
+      walkCtx.lineCap = 'round';
+      walkCtx.beginPath();
+      state.walk.path.forEach((p, i) => {
+        const px = toPx(p);
+        if (i === 0) walkCtx.moveTo(px.x, px.y); else walkCtx.lineTo(px.x, px.y);
+      });
+      walkCtx.stroke();
+    }
+
+    // measurement markers
+    for (const s of state.walk.samples) {
+      const px = toPx(s);
+      walkCtx.beginPath();
+      walkCtx.arc(px.x, px.y, 7, 0, Math.PI * 2);
+      walkCtx.fillStyle = colorForScoreCSS(s.score);
+      walkCtx.fill();
+      walkCtx.lineWidth = 1.5;
+      walkCtx.strokeStyle = '#ffffff';
+      walkCtx.stroke();
+      if (s.dead) {
+        walkCtx.strokeStyle = '#ffffff';
+        walkCtx.lineWidth = 1.5;
+        walkCtx.beginPath();
+        walkCtx.moveTo(px.x - 3, px.y - 3); walkCtx.lineTo(px.x + 3, px.y + 3);
+        walkCtx.moveTo(px.x + 3, px.y - 3); walkCtx.lineTo(px.x - 3, px.y + 3);
+        walkCtx.stroke();
+      }
+    }
+
+    // "you are here"
+    const headPx = toPx(currentPos);
+    walkCtx.beginPath();
+    walkCtx.arc(headPx.x, headPx.y, 9, 0, Math.PI * 2);
+    walkCtx.fillStyle = cssVar('--accent', '#2a78d6');
+    walkCtx.fill();
+    walkCtx.lineWidth = 2.5;
+    walkCtx.strokeStyle = '#ffffff';
+    walkCtx.stroke();
+
+    el.walkScaleBar.hidden = false;
+    el.walkScaleBarLine.style.width = `${Math.max(2, Math.round(view.scale))}px`;
+  }
+
+  function updateWalkControls() {
+    el.walkStartBtn.hidden = walking;
+    el.walkPauseBtn.hidden = !walking;
+    el.walkStopBtn.hidden = !walking;
+    el.walkHereBtn.hidden = !walking;
+    el.walkPauseBtn.textContent = walkPaused ? '▶ Продолжить' : '⏸ Пауза';
+  }
+
+  function updateWalkStats() {
+    const steps = Math.max(0, state.walk.path.length - 1);
+    const stride = state.settings.strideLength || DEFAULT_SETTINGS.strideLength;
+    const distance = steps * stride;
+    const samples = state.walk.samples;
+    const avgMbps = samples.length ? Math.round((samples.reduce((s, p) => s + (p.mbps || 0), 0) / samples.length) * 10) / 10 : null;
+    let clockHtml = '';
+    if (walking && walkStartTime) {
+      const elapsed = Math.floor((Date.now() - walkStartTime) / 1000);
+      const mm = String(Math.floor(elapsed / 60)).padStart(2, '0');
+      const ss = String(elapsed % 60).padStart(2, '0');
+      clockHtml = `<div class="stat"><span class="stat-value">${mm}:${ss}</span><span class="stat-label">время</span></div>`;
+    }
+    el.walkStatRow.innerHTML = `
+      <div class="stat"><span class="stat-value">${steps}</span><span class="stat-label">шагов</span></div>
+      <div class="stat"><span class="stat-value">${distance.toFixed(1)}</span><span class="stat-label">м пройдено</span></div>
+      <div class="stat"><span class="stat-value">${samples.length}</span><span class="stat-label">замеров</span></div>
+      <div class="stat"><span class="stat-value">${avgMbps != null ? avgMbps : '—'}</span><span class="stat-label">Мбит/с ср.</span></div>
+      ${clockHtml}`;
+  }
+
+  function detachWalkSensors() {
+    if (!sensorsAttached) return;
+    window.removeEventListener('devicemotion', onDeviceMotion);
+    window.removeEventListener('deviceorientationabsolute', onDeviceOrientation);
+    window.removeEventListener('deviceorientation', onDeviceOrientation);
+    sensorsAttached = false;
+  }
+
+  function disarmRecalibration() {
+    recalibrateArmed = false;
+    el.walkHereBtn.classList.remove('btn-primary');
+    el.walkHereBtn.classList.add('btn-ghost');
+  }
+
+  el.walkStartBtn.addEventListener('click', async () => {
+    if (!sensorsSupported()) {
+      showToast('На этом устройстве нет датчиков движения — используйте «Ручной режим».', 4000);
+      return;
+    }
+    const granted = await requestSensorPermission();
+    if (!granted) {
+      showToast('Нужно разрешение на датчики движения (акселерометр/компас), чтобы отслеживать шаги.', 4500);
+      return;
+    }
+    if (!sensorsAttached) {
+      window.addEventListener('devicemotion', onDeviceMotion);
+      window.addEventListener('deviceorientationabsolute', onDeviceOrientation);
+      window.addEventListener('deviceorientation', onDeviceOrientation);
+      sensorsAttached = true;
+    }
+    walking = true;
+    walkPaused = false;
+    walkStartTime = walkStartTime || Date.now();
+    if (state.walk.path.length > 0) {
+      const last = state.walk.path[state.walk.path.length - 1];
+      currentPos = { x: last.x, y: last.y };
+    } else {
+      currentPos = { x: 0, y: 0 };
+      state.walk.path.push({ x: 0, y: 0, t: Date.now() });
+    }
+    gravityEstimate = 9.8;
+    stepArmed = false;
+    const intervalSec = state.settings.sampleIntervalSec || DEFAULT_SETTINGS.sampleIntervalSec;
+    measurementTimer = setInterval(walkMeasurementTick, intervalSec * 1000);
+    walkMeasurementTick();
+    updateWalkControls();
+    updateWalkStats();
+    renderWalk();
+  });
+
+  el.walkPauseBtn.addEventListener('click', () => {
+    walkPaused = !walkPaused;
+    el.walkPauseBtn.textContent = walkPaused ? '▶ Продолжить' : '⏸ Пауза';
+  });
+
+  el.walkStopBtn.addEventListener('click', () => {
+    walking = false;
+    walkPaused = false;
+    if (measurementTimer) { clearInterval(measurementTimer); measurementTimer = null; }
+    detachWalkSensors();
+    disarmRecalibration();
+    updateWalkControls();
+    updateWalkStats();
+    hideToast();
+  });
+
+  el.walkHereBtn.addEventListener('click', () => {
+    recalibrateArmed = !recalibrateArmed;
+    el.walkHereBtn.classList.toggle('btn-primary', recalibrateArmed);
+    el.walkHereBtn.classList.toggle('btn-ghost', !recalibrateArmed);
+    if (recalibrateArmed) showToast('Коснитесь карты в точке, где вы сейчас стоите…');
+    else hideToast();
+  });
+
+  el.walkMapWrap.addEventListener('click', (e) => {
+    if (!recalibrateArmed || !walkView) return;
+    const rect = el.walkMapWrap.getBoundingClientRect();
+    const mx = (e.clientX - rect.left - walkView.offX) / walkView.scale;
+    const my = (e.clientY - rect.top - walkView.offY) / walkView.scale;
+    currentPos = { x: mx, y: my };
+    state.walk.path.push({ x: mx, y: my, t: Date.now() });
+    saveState();
+    disarmRecalibration();
+    showToast('Позиция скорректирована.', 1800);
+    updateWalkStats();
+    renderWalk();
+  });
+
+  el.clearWalkBtn.addEventListener('click', () => {
+    if (state.walk.path.length === 0 && state.walk.samples.length === 0) return;
+    if (!confirm('Удалить весь пройденный маршрут и замеры прогулки? Это нельзя отменить.')) return;
+    if (walking) el.walkStopBtn.click();
+    state.walk = { path: [], samples: [] };
+    currentPos = { x: 0, y: 0 };
+    walkStartTime = 0;
+    saveState();
+    updateWalkStats();
+    renderWalk();
+  });
+
   // ---------------------------------------------------------------- init
 
   function init() {
     loadState();
     applyMapAspect();
-    // wait one frame so aspect-ratio has applied before measuring the box
+    updateWalkControls();
+    updateWalkStats();
+    // wait one frame so layout (and aspect-ratio) has applied before measuring boxes
     requestAnimationFrame(() => {
-      renderAll();
+      renderWalk();
       renderPointsTable();
       renderStats();
     });

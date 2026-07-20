@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Хитмап интернета в квартире</title>
-<meta name="description" content="Ходите по квартире с телефоном, отмечайте точки на плане — сайт замеряет реальную скорость и задержку интернета и строит тепловую карту покрытия.">
+<meta name="description" content="Ходите по квартире с телефоном в руках — сайт сам отслеживает шаги и направление, замеряет реальную скорость и задержку интернета и строит тепловую карту покрытия.">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%93%B6%3C/text%3E%3C/svg%3E">
 <link rel="stylesheet" href="style.css">
 </head>
@@ -16,7 +16,7 @@
       <span class="brand-icon" aria-hidden="true">📶</span>
       <div>
         <h1>Хитмап интернета в квартире</h1>
-        <p class="subtitle">Ходите по квартире, отмечайте точки — карта покажет, где интернет живёт, а где нет</p>
+        <p class="subtitle">Возьмите телефон, нажмите «Начать прогулку» и походите по квартире — карта нарисуется сама</p>
       </div>
     </div>
     <div class="topbar-actions">
@@ -31,42 +31,90 @@
   <main class="layout">
 
     <section class="map-panel">
-      <div class="map-toolbar">
-        <button id="addPointBtn" class="btn btn-primary" type="button" aria-pressed="false">
-          📍 Добавить точку
-        </button>
-        <div class="stat-row" id="statRow" aria-live="polite"></div>
-      </div>
-
-      <div class="map-wrap" id="mapWrap">
-        <canvas id="mapCanvas"></canvas>
-        <canvas id="markerCanvas"></canvas>
-        <div class="hint-banner" id="hintBanner" hidden>Коснитесь плана в том месте, где вы сейчас стоите</div>
-        <div class="empty-hint" id="emptyHint">
-          <p>Пока нет ни одного измерения.</p>
-          <p class="empty-hint-sub">Загрузите фото плана квартиры (необязательно) и нажмите «Добавить точку» — затем коснитесь карты там, где стоите.</p>
-        </div>
-        <div class="pulse-marker" id="pulseMarker" hidden></div>
-        <div class="popover" id="popover" hidden role="dialog"></div>
+      <div class="mode-tabs" role="tablist">
+        <button class="mode-tab" id="tabWalk" role="tab" aria-selected="true" type="button">🚶 Авто-прогулка</button>
+        <button class="mode-tab" id="tabManual" role="tab" aria-selected="false" type="button">📍 Ручной режим</button>
       </div>
 
       <div class="toast" id="toast" hidden role="status" aria-live="polite"></div>
 
-      <div class="legend">
-        <div class="legend-bar" aria-hidden="true"></div>
-        <div class="legend-ticks">
-          <span>❌ Нет сети</span>
-          <span>Плохо</span>
-          <span>Слабо</span>
-          <span>Хорошо</span>
-          <span>Отлично</span>
+      <!-- ===== auto-walk mode: dead-reckoning via step counter + compass ===== -->
+      <div id="walkPanel" class="mode-panel">
+        <div class="map-toolbar">
+          <div class="walk-controls">
+            <button id="walkStartBtn" class="btn btn-primary" type="button">▶ Начать прогулку</button>
+            <button id="walkPauseBtn" class="btn btn-ghost" type="button" hidden>⏸ Пауза</button>
+            <button id="walkStopBtn" class="btn btn-ghost" type="button" hidden>⏹ Стоп</button>
+            <button id="walkHereBtn" class="btn btn-ghost" type="button" hidden title="Коснитесь карты в точке, где вы сейчас стоите — поправит накопившийся дрейф">🎯 Я здесь</button>
+          </div>
+          <div class="stat-row" id="walkStatRow" aria-live="polite"></div>
+        </div>
+
+        <div class="map-wrap" id="walkMapWrap">
+          <canvas id="walkCanvas"></canvas>
+          <div class="empty-hint" id="walkEmptyHint">
+            <p>Нажмите «Начать прогулку» и ходите по квартире с телефоном в руках.</p>
+            <p class="empty-hint-sub">Нужны датчики движения (акселерометр + компас) — сайт спросит разрешение. Работает только на телефоне: на компьютере датчиков нет, используйте «Ручной режим».</p>
+          </div>
+          <div class="scale-bar" id="walkScaleBar" hidden>
+            <span class="scale-bar-line" id="walkScaleBarLine"></span>
+            <span id="walkScaleBarLabel">1 м</span>
+          </div>
+        </div>
+
+        <p class="walk-note">Датчики телефона дрейфуют — карта будет приблизительной. Проходя мимо приметного места (входная дверь, угол), жмите «🎯 Я здесь» и коснитесь этого места на карте, чтобы поправить накопившуюся погрешность.</p>
+
+        <div class="legend">
+          <div class="legend-bar" aria-hidden="true"></div>
+          <div class="legend-ticks">
+            <span>❌ Нет сети</span>
+            <span>Плохо</span>
+            <span>Слабо</span>
+            <span>Хорошо</span>
+            <span>Отлично</span>
+          </div>
+        </div>
+
+        <button id="clearWalkBtn" class="btn btn-danger-ghost btn-sm" type="button">🗑 Очистить прогулку</button>
+      </div>
+
+      <!-- ===== manual mode: tap a point on an (optional) floorplan photo ===== -->
+      <div id="manualPanel" class="mode-panel" hidden>
+        <div class="map-toolbar">
+          <button id="addPointBtn" class="btn btn-primary" type="button" aria-pressed="false">
+            📍 Добавить точку
+          </button>
+          <div class="stat-row" id="statRow" aria-live="polite"></div>
+        </div>
+
+        <div class="map-wrap" id="mapWrap">
+          <canvas id="mapCanvas"></canvas>
+          <canvas id="markerCanvas"></canvas>
+          <div class="hint-banner" id="hintBanner" hidden>Коснитесь плана в том месте, где вы сейчас стоите</div>
+          <div class="empty-hint" id="emptyHint">
+            <p>Пока нет ни одного измерения.</p>
+            <p class="empty-hint-sub">Загрузите фото плана квартиры (необязательно) и нажмите «Добавить точку» — затем коснитесь карты там, где стоите.</p>
+          </div>
+          <div class="pulse-marker" id="pulseMarker" hidden></div>
+          <div class="popover" id="popover" hidden role="dialog"></div>
+        </div>
+
+        <div class="legend">
+          <div class="legend-bar" aria-hidden="true"></div>
+          <div class="legend-ticks">
+            <span>❌ Нет сети</span>
+            <span>Плохо</span>
+            <span>Слабо</span>
+            <span>Хорошо</span>
+            <span>Отлично</span>
+          </div>
         </div>
       </div>
     </section>
 
     <aside class="side-panel">
       <div class="side-panel-header">
-        <h2>Точки измерений</h2>
+        <h2>Точки измерений (ручной режим)</h2>
         <div class="side-panel-actions">
           <button id="snapshotBtn" class="btn btn-ghost btn-sm" type="button">📷 Снимок</button>
           <button id="exportBtn" class="btn btn-ghost btn-sm" type="button">⭳ Экспорт</button>
@@ -99,7 +147,8 @@
   </main>
 
   <footer class="footer">
-    <p><strong>Как это работает:</strong> в каждой точке сайт делает несколько коротких запросов к вашему же хостингу (замер задержки) и скачивает тестовый файл (замер скорости). Это отражает реальный опыт «работает ли тут интернет», а не лабораторный спидтест — точность зависит от вашего хостинга и CDN.</p>
+    <p><strong>Как это работает:</strong> в «Авто-прогулке» телефон считает ваши шаги акселерометром и направление — компасом, и сам рисует пройденный путь (координаты внутри квартиры GPS не даёт — сигнала спутников там обычно нет или он слишком неточный). Параллельно, пока вы идёте, сайт делает короткие запросы к вашему же хостингу (замер задержки) и скачивает тестовый файл (замер скорости) и раскрашивает путь по результату. Это отражает реальный опыт «работает ли тут интернет», а не лабораторный спидтест.</p>
+    <p><strong>Точность:</strong> счёт шагов и компас телефона не идеальны и накапливают дрейф за долгую прогулку — карта будет приблизительной копией квартиры, не чертежом. Кнопка «🎯 Я здесь» у приметных мест поправляет накопившуюся ошибку.</p>
     <p><strong>Приватность:</strong> план квартиры и все измерения хранятся только в памяти вашего браузера (localStorage). Никуда, кроме вашего собственного сайта, ничего не отправляется. Кнопка «Экспорт» сохраняет данные в JSON-файл для бэкапа.</p>
   </footer>
 
@@ -110,6 +159,16 @@
       <label class="field">
         <span>Опорная скорость (100% на карте), Мбит/с</span>
         <input type="number" id="referenceMbpsInput" min="1" max="2000" step="1">
+      </label>
+
+      <label class="field">
+        <span>Длина шага для авто-прогулки, м</span>
+        <input type="number" id="strideLengthInput" min="0.3" max="1.5" step="0.05">
+      </label>
+
+      <label class="field">
+        <span>Как часто замерять во время ходьбы, сек</span>
+        <input type="number" id="sampleIntervalInput" min="1" max="15" step="1">
       </label>
 
       <fieldset class="field">
