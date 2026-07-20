@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Хитмап интернета в квартире</title>
+<meta name="description" content="Ходите по квартире с телефоном, отмечайте точки на плане — сайт замеряет реальную скорость и задержку интернета и строит тепловую карту покрытия.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%93%B6%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="app">
+
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-icon" aria-hidden="true">📶</span>
+      <div>
+        <h1>Хитмап интернета в квартире</h1>
+        <p class="subtitle">Ходите по квартире, отмечайте точки — карта покажет, где интернет живёт, а где нет</p>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <label class="btn btn-ghost" for="floorplanInput">
+        🖼 План квартиры
+        <input type="file" id="floorplanInput" accept="image/*" hidden>
+      </label>
+      <button id="settingsBtn" class="btn btn-ghost" type="button" aria-haspopup="dialog">⚙ Настройки</button>
+    </div>
+  </header>
+
+  <main class="layout">
+
+    <section class="map-panel">
+      <div class="map-toolbar">
+        <button id="addPointBtn" class="btn btn-primary" type="button" aria-pressed="false">
+          📍 Добавить точку
+        </button>
+        <div class="stat-row" id="statRow" aria-live="polite"></div>
+      </div>
+
+      <div class="map-wrap" id="mapWrap">
+        <canvas id="mapCanvas"></canvas>
+        <canvas id="markerCanvas"></canvas>
+        <div class="hint-banner" id="hintBanner" hidden>Коснитесь плана в том месте, где вы сейчас стоите</div>
+        <div class="empty-hint" id="emptyHint">
+          <p>Пока нет ни одного измерения.</p>
+          <p class="empty-hint-sub">Загрузите фото плана квартиры (необязательно) и нажмите «Добавить точку» — затем коснитесь карты там, где стоите.</p>
+        </div>
+        <div class="pulse-marker" id="pulseMarker" hidden></div>
+        <div class="popover" id="popover" hidden role="dialog"></div>
+      </div>
+
+      <div class="toast" id="toast" hidden role="status" aria-live="polite"></div>
+
+      <div class="legend">
+        <div class="legend-bar" aria-hidden="true"></div>
+        <div class="legend-ticks">
+          <span>❌ Нет сети</span>
+          <span>Плохо</span>
+          <span>Слабо</span>
+          <span>Хорошо</span>
+          <span>Отлично</span>
+        </div>
+      </div>
+    </section>
+
+    <aside class="side-panel">
+      <div class="side-panel-header">
+        <h2>Точки измерений</h2>
+        <div class="side-panel-actions">
+          <button id="snapshotBtn" class="btn btn-ghost btn-sm" type="button">📷 Снимок</button>
+          <button id="exportBtn" class="btn btn-ghost btn-sm" type="button">⭳ Экспорт</button>
+          <label class="btn btn-ghost btn-sm" for="importInput">⭱ Импорт
+            <input type="file" id="importInput" accept="application/json" hidden>
+          </label>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table class="points-table" id="pointsTable">
+          <thead>
+            <tr>
+              <th scope="col">#</th>
+              <th scope="col">Качество</th>
+              <th scope="col">Пинг</th>
+              <th scope="col">Скорость</th>
+              <th scope="col">Когда</th>
+              <th scope="col"><span class="sr-only">Действия</span></th>
+            </tr>
+          </thead>
+          <tbody id="pointsTableBody"></tbody>
+        </table>
+        <p class="table-empty" id="tableEmpty">Список пуст — добавьте первую точку на плане.</p>
+      </div>
+
+      <button id="clearPointsBtn" class="btn btn-danger-ghost btn-sm" type="button">🗑 Очистить все точки</button>
+    </aside>
+
+  </main>
+
+  <footer class="footer">
+    <p><strong>Как это работает:</strong> в каждой точке сайт делает несколько коротких запросов к вашему же хостингу (замер задержки) и скачивает тестовый файл (замер скорости). Это отражает реальный опыт «работает ли тут интернет», а не лабораторный спидтест — точность зависит от вашего хостинга и CDN.</p>
+    <p><strong>Приватность:</strong> план квартиры и все измерения хранятся только в памяти вашего браузера (localStorage). Никуда, кроме вашего собственного сайта, ничего не отправляется. Кнопка «Экспорт» сохраняет данные в JSON-файл для бэкапа.</p>
+  </footer>
+
+  <div class="modal-backdrop" id="settingsModal" hidden>
+    <div class="modal" role="dialog" aria-labelledby="settingsTitle" aria-modal="true">
+      <h2 id="settingsTitle">Настройки</h2>
+
+      <label class="field">
+        <span>Опорная скорость (100% на карте), Мбит/с</span>
+        <input type="number" id="referenceMbpsInput" min="1" max="2000" step="1">
+      </label>
+
+      <fieldset class="field">
+        <legend>Тест скорости</legend>
+        <label class="radio-row">
+          <input type="radio" name="testSize" value="quick"> Быстрый (~1 МБ, быстрее, менее точный на скоростных сетях)
+        </label>
+        <label class="radio-row">
+          <input type="radio" name="testSize" value="thorough"> Точный (~4 МБ, дольше, точнее на быстром интернете)
+        </label>
+      </fieldset>
+
+      <label class="checkbox-row">
+        <input type="checkbox" id="showLabelsInput">
+        Показывать баллы прямо на точках карты
+      </label>
+
+      <div class="modal-actions">
+        <button id="removeImageBtn" class="btn btn-danger-ghost btn-sm" type="button">Удалить план квартиры</button>
+        <button id="settingsCloseBtn" class="btn btn-primary btn-sm" type="button">Готово</button>
+      </div>
+    </div>
+  </div>
+
+</div>
+<script src="app.js"></script>
+</body>
+</html>
